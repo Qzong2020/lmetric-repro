@@ -138,6 +138,7 @@ fn finish_reason_to_openai(reason: i32) -> String {
 async fn chat_completions(
     infer: Extension<Infer>,
     info: Extension<Info>,
+    headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     let stream = req.stream.unwrap_or(false);
@@ -168,7 +169,9 @@ async fn chat_completions(
     };
 
     if stream {
-        Ok(chat_completions_stream(infer, model_id, gen_req).await.into_response())
+        let run_request = headers.get("x-lmetric-run-request")
+            .and_then(|header| header.to_str().ok()).map(str::to_owned);
+        Ok(chat_completions_stream(infer, model_id, gen_req, run_request).await.into_response())
     } else {
         chat_completions_non_stream(infer, model_id, gen_req).await
     }
@@ -234,6 +237,7 @@ async fn chat_completions_stream(
     Extension(infer): Extension<Infer>,
     model_id: String,
     req: GenerateRequest,
+    run_request: Option<String>,
 ) -> (HeaderMap, Sse<impl Stream<Item = Result<Event, Infallible>>>) {
     let start_time = Instant::now();
     metrics::increment_counter!("blitz_request_count");
@@ -254,6 +258,9 @@ async fn chat_completions_stream(
         match infer.generate_stream(req).await {
             Ok((request_id, _permit, mut response_stream)) => {
                 let chat_id = format!("chatcmpl-{}", request_id);
+                if let Some(run_request) = run_request {
+                    tracing::info!(target: "lifecycle", %run_request, request_id, "GOODPUT_REQUEST");
+                }
 
                 // First chunk: role announcement
                 let first_chunk = ChatCompletionChunk {

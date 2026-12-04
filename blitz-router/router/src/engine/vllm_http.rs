@@ -44,6 +44,10 @@ impl Clone for VllmClient {
     }
 }
 
+pub(super) fn goodput_abort_enabled() -> bool {
+    std::env::var("LMETRIC_GOODPUT_ABORT").as_deref() == Ok("1")
+}
+
 impl VllmClient {
     pub fn new(base_url: &str, model_name: &str) -> Self {
         // NOTE: we shouldn't set timeout,
@@ -82,6 +86,54 @@ impl VllmClient {
         self.send_request("/v1/completions", id, json!(request2vllm)).await
     }
 
+    pub(super) fn watch_disconnect(
+        &self,
+        id: u64,
+        mut completion: JoinHandle<Result<Response, VllmClientError>>,
+        response_tx: mpsc::UnboundedSender<
+            Result<crate::scheduler::infer::InferStreamResponse, crate::scheduler::infer::InferError>,
+        >,
+    ) {
+        let client = self.client.clone();
+        let url = format!("{}/lmetric-goodput/abort/{id}", self.base_url);
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = &mut completion => return,
+                _ = response_tx.closed() => {}
+            }
+            let transport = std::env::var("LMETRIC_GOODPUT_CANCEL_TRANSPORT");
+            if transport.as_deref() == Ok("disconnect") {
+                completion.abort();
+                return;
+            }
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let status = tokio::select! {
+                    biased;
+                    _ = &mut completion => return,
+                    result = client.post(&url).timeout(std::time::Duration::from_secs(1)).send() =>
+                        result.map(|response| response.status()),
+                };
+                match status {
+                    Ok(code) if code.is_success() => {
+                        if transport.as_deref() == Ok("explicit-and-disconnect") {
+                            completion.abort();
+                        }
+                        return;
+                    }
+                    Ok(code) if code == reqwest::StatusCode::NOT_FOUND
+                        && tokio::time::Instant::now() < until => {}
+                    other => {
+                        tracing::error!(request_id = id, status = ?other, "GOODPUT_ABORT_DISPATCH_ERROR");
+                        return;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+    }
+
     /// XXX: just a work around!
     pub fn get_error_rx(&mut self) -> mpsc::UnboundedReceiver<u64> {
         self.error_req_idx_rx.take().expect(
@@ -105,6 +157,12 @@ impl VllmClient {
         let error_tx = self.error_req_ids_tx.clone();
 
         tokio::spawn(async move {
+            if tracing::enabled!(target: "request_timing", tracing::Level::DEBUG) {
+                if let Some(t_ns) = crate::request_timing::monotonic_ns() {
+                    tracing::debug!(target: "request_timing", request_id = id, t_ns,
+                        "ROUTER_DISPATCH");
+                }
+            }
             tracing::debug!("Request_{id} about to POST to completions ...");
             match request.send().await {
                 Ok(response) => {
@@ -145,7 +203,14 @@ impl VllmClient {
 
         let url = format!("{}/v1/metrics", self.base_url);
 
-        let client = es::ClientBuilder::for_url(url.as_str())?.body(dummy_body).build();
+        // Journal state belongs to one uninterrupted backend session. Automatic
+        // reconnect can swallow a connection reset and retry a dead peer forever,
+        // leaving stale cache state eligible for routing. Let the completion
+        // loop observe the failure and invalidate this backend instead.
+        let client = es::ClientBuilder::for_url(url.as_str())?
+            .body(dummy_body)
+            .reconnect(es::ReconnectOptions::reconnect(false).retry_initial(false).build())
+            .build();
 
         Ok(Box::new(client))
     }
@@ -187,6 +252,8 @@ pub(crate) struct VllmMetric {
     pub preempted_ids: Vec<u64>,
     #[serde(default)]
     pub aborted_requests: Vec<u64>,
+    #[serde(default)]
+    pub stopped_prefill: IntMap<u64, usize>,
     #[serde(default)]
     pub step_id: u64,
 }
@@ -326,6 +393,7 @@ pub(super) struct MetricSequence {
     epoch: Option<String>,
     last: u64,
     mutation_last: u64,
+    journal_version: Option<String>,
     kv_mode: bool,
     failed: bool,
 }
@@ -357,15 +425,18 @@ impl MetricSequence {
         }
         let kv_mode = metric.lmetric_protocol.as_deref() == Some("request-kv-v1");
         if self.versioned() && kv_mode != self.kv_mode { return Err("KV capability changed".into()); }
-        if kv_mode && !cfg!(all(any(feature="lmetric-q",feature="join-shortest-weight-q"),feature="radixtree-blockhash",not(feature="simulator"))) {
-            return Err("KV journal requires lmetric-q or join-shortest-weight-q/radixtree without simulator".into());
+        if kv_mode && !cfg!(all(any(feature="lmetric-q",feature="lmetric-m2",feature="join-shortest-weight-q",feature="round-robin-q",feature="most-hit-q",feature="preble-q",feature="dynamo-q"),feature="radixtree-blockhash",not(feature="simulator"))) {
+            return Err("KV journal requires an audited policy/radixtree without simulator".into());
         }
         let mut mutation_last = self.mutation_last;
         if kv_mode {
             let j = metric.kv_journal.as_ref().ok_or("missing KV journal")?;
-            if j.version != "kv-journal-v1" || j.observation_kind != "scheduler_cache_metadata"
+            if !matches!(j.version.as_str(), "kv-journal-v1" | "kv-journal-v2") || j.observation_kind != "scheduler_cache_metadata"
                 || !(2..=1_000_000).contains(&j.num_blocks) || j.mutations.len() > 8192 {
                 return Err("invalid KV journal capabilities/bounds".into());
+            }
+            if self.journal_version.as_deref().map_or(false, |v| v != j.version) {
+                return Err("KV journal version changed within session".into());
             }
             for m in &j.mutations {
                 if m.mutation_seq != mutation_last + 1 || m.group_id != 0
@@ -412,7 +483,13 @@ impl MetricSequence {
                 return Err("Invalid request-v1 request output".into());
             }
         }
+        if !metric.stopped_prefill.is_empty()
+            && (!kv_mode || !goodput_abort_enabled()
+                || metric.stopped_prefill.keys().any(|id| seen.contains(id))) {
+            return Err("Invalid goodput stop acknowledgement".into());
+        }
         self.epoch = Some(epoch.to_owned());
+        self.journal_version = metric.kv_journal.as_ref().map(|j| j.version.clone());
         self.last = metric.step_id;
         self.kv_mode = kv_mode;
         self.mutation_last = mutation_last;
@@ -420,7 +497,7 @@ impl MetricSequence {
     }
 }
 
-#[cfg(all(test, feature="join-shortest-weight-q", not(feature="lmetric-q")))]
+#[cfg(all(test, any(feature="join-shortest-weight-q",feature="round-robin-q",feature="most-hit-q"), not(feature="lmetric-q")))]
 mod dual_baseline_tests {
     use super::*;
     #[test]

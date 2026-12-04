@@ -777,6 +777,7 @@ mod tests {
             op_exec_log: None,
             preempted_ids: Vec::new(),
             aborted_requests: Vec::new(),
+            stopped_prefill: Default::default(),
             step_id,
         }
     }

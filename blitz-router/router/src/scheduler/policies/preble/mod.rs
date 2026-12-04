@@ -281,7 +281,7 @@ mod bs_q_policy_tests {
         (0..n)
             .map(|_| {
                 Arc::new(Mutex::new(ScheduleContext {
-                    kv_journal: Default::default(), lmetric: LMetric::default(),
+                    #[cfg(feature = "dynamo-q")] dynamo: None, kv_journal: Default::default(), lmetric: LMetric::default(),
                     block_hash: PrefixBlockHash::new(1024),
                 }))
             })

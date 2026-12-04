@@ -24,6 +24,10 @@ use crate::ScheduleContext;
 pub trait Policy {
     type GlobalContext: Default + Send + Sync + 'static;
 
+    /// Called once when Append is processed, before any admission attempts.
+    /// Retries of schedule() must not count a request as a new arrival.
+    fn observe_arrival(_entry: &Entry, _gctx: &mut Self::GlobalContext) {}
+
     fn schedule<'a>(
         entry: &'a Entry,
         all_sctx: &'a [Arc<Mutex<ScheduleContext>>],

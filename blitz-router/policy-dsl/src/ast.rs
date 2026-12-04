@@ -11,4 +11,6 @@ pub(crate) struct PolicyInput {
     /// `chosen: usize` is in scope (the selected replica index). The lint
     /// allows mutations to `gctx` and method calls.
     pub after_extra: Option<Block>,
+    /// Optional once-per-Append hook, distinct from retryable schedule().
+    pub on_arrival: Option<Block>,
 }

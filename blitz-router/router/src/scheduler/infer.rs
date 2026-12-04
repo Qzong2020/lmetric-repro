@@ -64,7 +64,7 @@ impl Infer {
         let all_schedule_contexts: Vec<Arc<Mutex<ScheduleContext>>> = (0..num_replicas)
             .map(|_| {
                 Arc::new(Mutex::new(ScheduleContext {
-                    kv_journal: Default::default(), lmetric: LMetric::default(),
+                    #[cfg(feature = "dynamo-q")] dynamo: None, kv_journal: Default::default(), lmetric: LMetric::default(),
                     // FIXME(@Healthcliff-Ding): a hack for Qwen2.5-7B
                     block_hash: PrefixBlockHash::new(83000 + 1),
                 }))
@@ -361,6 +361,43 @@ pub enum InferError {
     IncompleteGeneration,
 }
 
+/// Incremental UTF-8 decoding, with one text fragment per actual token.
+/// Final incomplete bytes are flushed into the final real token's fragment.
+pub(crate) struct TokenTextDecoder {
+    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+    all_ids: Vec<u32>,
+    context_ids: Vec<u32>,
+    prefix: String,
+    prefix_index: usize,
+    emitted: String,
+}
+
+impl TokenTextDecoder {
+    pub(crate) fn new(tokenizer: Option<Arc<tokenizers::Tokenizer>>) -> Self {
+        Self { tokenizer, all_ids: Vec::new(), context_ids: Vec::new(),
+            prefix: String::new(), prefix_index: 0, emitted: String::new() }
+    }
+
+    pub(crate) fn step(&mut self, id: u32, finished: bool) -> Result<String, InferError> {
+        let Some(tokenizer) = &self.tokenizer else { return Ok(String::new()); };
+        self.all_ids.push(id);
+        let fragment = if finished {
+            let text = tokenizer.decode(&self.all_ids, false)
+                .map_err(|e| InferError::GenerationError(e.to_string()))?;
+            text.strip_prefix(&self.emitted)
+                .ok_or_else(|| InferError::GenerationError("Streaming text prefix changed".into()))?
+                .to_owned()
+        } else {
+            tokenizers::tokenizer::step_decode_stream(tokenizer.as_ref(), id, false,
+                &mut self.context_ids, &mut self.prefix, &mut self.prefix_index)
+                .map_err(|e| InferError::GenerationError(e.to_string()))?
+                .unwrap_or_default()
+        };
+        self.emitted.push_str(&fragment);
+        Ok(fragment)
+    }
+}
+
 impl InferError {
     pub(crate) fn error_type(&self) -> &str {
         match self {
@@ -391,6 +428,27 @@ fn assemble_generated_text(
 #[cfg(test)]
 mod gateway_aggregation_tests {
     use super::*;
+    #[test]
+    fn streaming_utf8_keeps_token_events_and_flushes_final_incomplete_bytes() {
+        use tokenizers::{models::bpe::BPE, decoders::byte_fallback::ByteFallback};
+        let vocab: [(String,u32);3] = [("<0xC3>".into(),0),("<0xA9>".into(),1),("x".into(),2)];
+        let model = BPE::builder().vocab_and_merges(vocab, vec![])
+            .byte_fallback(true).build().unwrap();
+        let mut tokenizer = tokenizers::Tokenizer::new(model);
+        tokenizer.with_decoder(Some(ByteFallback::default()));
+        let tokenizer = Arc::new(tokenizer);
+        assert_ne!(tokenizer.decode(&[0],false).unwrap() + &tokenizer.decode(&[1],false).unwrap(), "é");
+        let mut decoder = TokenTextDecoder::new(Some(tokenizer.clone()));
+        let fragments = [decoder.step(0,false).unwrap(), decoder.step(1,false).unwrap(),
+            decoder.step(2,true).unwrap()];
+        assert_eq!(fragments, ["", "é", "x"]);
+        assert_eq!(fragments.concat(), tokenizer.decode(&[0,1,2],false).unwrap());
+        let mut cut = TokenTextDecoder::new(Some(tokenizer.clone()));
+        assert_eq!(cut.step(0,true).unwrap(), tokenizer.decode(&[0],false).unwrap());
+        let mut other = TokenTextDecoder::new(Some(tokenizer));
+        assert_eq!(other.step(2,false).unwrap(), "x");
+        assert_eq!(other.step(0,true).unwrap(), "�");
+    }
     #[test]
     fn gateway_aggregation_counts_and_decodes_complete_token_sequence() {
         let model=tokenizers::models::wordlevel::WordLevel::builder()

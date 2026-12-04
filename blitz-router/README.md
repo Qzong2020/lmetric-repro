@@ -67,3 +67,9 @@ Modification details in `NOTICE` and individual source files.
 The local vLLM-Ascend 0.23.0 request/execution prototype uses versioned SSE,
 with CPU synthetic replay validation and no KV mutation export or NPU result.
 See [scope, configuration and tests](docs/ascend-request-events.md).
+
+### Dynamo v1.1.0 routing baseline
+
+The `dynamo-q` feature embeds the official v1.1.0 CPU selector and active-sequence tracker in the existing Ascend Router. It uses aggregated routing, pending-prefill accounting, shared prompt-block deduplication and upstream tie selection. Official Rust sources and Apache-2.0 notices are preserved in [vendor/dynamo-v1.1.0](vendor/dynamo-v1.1.0/UPSTREAM.json); transport, confirmed cache events and queues remain local.
+
+Use the schema-2 [v1.1.0 profile](../configs/policy_ports/dynamo_v1_1_0.json). Archived schema-1 profiles remain available for historical binaries and are rejected by the new binary. See [alignment and four-card validation](../docs/dynamo_v1_1_0_alignment_2026-11-04.md) for current test status and scope.

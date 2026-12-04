@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor/dynamo-v1.1.0/lib/kv-router", "vendor/dynamo-v1.1.0/lib/tokens"]
 members = ["router", "request-sim", "policy-dsl", "radixtree"]
 
 [workspace.package]

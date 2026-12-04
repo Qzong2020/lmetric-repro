@@ -171,7 +171,7 @@ impl RadixTreeBlockHash {
         // duplicate-prefix bug).
         for (i, &alias_bid) in block_indices.iter().enumerate() {
             if self.block_to_node[alias_bid as usize].is_null() {
-                (*node).payload[i].push(alias_bid);
+                (&mut (*node).payload)[i].push(alias_bid);
                 self.block_to_node[alias_bid as usize] = node;
             }
         }
@@ -353,7 +353,7 @@ impl RadixTreeBlockHash {
         while consumed < key.len() {
             let child_opt = match &(*cur).children {
                 Children::Small(v) => v.iter().copied().find(|&n| {
-                    !(*n).value.is_empty() && (*n).value[0] == key[consumed]
+                    !(*n).value.is_empty() && (&(*n).value)[0] == key[consumed]
                 }),
                 Children::Large(m) => m.get(&key[consumed]).copied(),
             };
@@ -363,10 +363,10 @@ impl RadixTreeBlockHash {
             };
             let val_len = (*child).value.len();
             let mut i = 0;
-            while i < val_len && consumed < key.len() && (*child).value[i] == key[consumed] {
+            while i < val_len && consumed < key.len() && (&(*child).value)[i] == key[consumed] {
                 let alias_bid = aliases[consumed];
                 if self.block_to_node[alias_bid as usize].is_null() {
-                    (*child).payload[i].push(alias_bid);
+                    (&mut (*child).payload)[i].push(alias_bid);
                     self.block_to_node[alias_bid as usize] = child;
                 }
                 i += 1;
@@ -456,7 +456,7 @@ impl RadixTreeBlockHash {
                             // validate block to node map for the newly extended
                             // suffix only (existing positions were already valid)
                             let new_start = (*node).payload.len() - remain_value.len();
-                            for bids in (*node).payload[new_start..].iter() {
+                            for bids in (&(*node).payload)[new_start..].iter() {
                                 for &block_id in bids.iter() {
                                     assert!(
                                         self.block_to_node[block_id as usize].is_null()
@@ -682,13 +682,13 @@ impl RadixTreeBlockHash {
             // precond: `node` is not nil
             // precond: `block_id` must exist in some `payload[pos]` of `node`
             let mut pos = 0;
-            while pos < (*node).payload.len() && !(*node).payload[pos].contains(&block_id) {
+            while pos < (*node).payload.len() && !(&(*node).payload)[pos].contains(&block_id) {
                 pos += 1;
             }
             debug_assert!(pos < (*node).payload.len());
 
             // Remove this specific bid from the SmallVec at pos.
-            let bids_at_pos = &mut (*node).payload[pos];
+            let bids_at_pos = &mut (&mut (*node).payload)[pos];
             let idx = bids_at_pos.iter().position(|&b| b == block_id).unwrap();
             bids_at_pos.remove(idx);
             self.block_to_node[block_id as usize] = null_mut();

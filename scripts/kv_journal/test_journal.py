@@ -134,7 +134,9 @@ class JournalTests(unittest.TestCase):
         cfg=NS(parallel_config=NS(tensor_parallel_size=1,pipeline_parallel_size=1,data_parallel_size=1),model_config=NS(enforce_eager=True,max_model_len=1024,runner_type='generate',is_multimodal_model=False),cache_config=NS(enable_prefix_caching=True),scheduler_config=NS(max_num_seqs=1),speculative_config=None,kv_transfer_config=None,ec_transfer_config=None,lora_config=None)
         with patch.dict(os.environ,{'VLLM_LMETRIC_KV_EVENTS':'1'}):
             validate_config(cfg)
-            cfg.scheduler_config.max_num_seqs=2
+            cfg.scheduler_config.max_num_seqs=16
+            validate_config(cfg)
+            cfg.scheduler_config.max_num_seqs=17
             with self.assertRaises(ValueError):validate_config(cfg)
             cfg.scheduler_config.max_num_seqs=1;cfg.model_config.enforce_eager=False
             with self.assertRaises(ValueError):validate_config(cfg)

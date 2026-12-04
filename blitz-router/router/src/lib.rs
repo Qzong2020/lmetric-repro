@@ -9,8 +9,12 @@ compile_error!("You must enable either `vllm-backend` or `zmq-backend`!");
 mod engine;
 mod gateway;
 mod scheduler;
+#[cfg(feature = "vllm-backend")]
+mod request_timing;
 
 pub mod types;
+#[cfg(any(feature = "preble-q", feature = "dynamo-q", feature = "dynamo-po-q", feature = "lmetric-hotspot-q"))]
+pub mod policy_parameters;
 
 #[allow(unused_imports)]
 pub use engine::*;

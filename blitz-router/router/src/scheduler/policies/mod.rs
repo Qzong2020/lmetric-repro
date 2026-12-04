@@ -49,6 +49,10 @@ pub(crate) mod least_ttft;
 pub(crate) mod llm_d;
 #[cfg(feature = "lmetric-q")]
 pub(crate) mod lmetric;
+#[cfg(feature = "lmetric-m2")]
+mod lmetric_m2;
+#[cfg(feature = "lmetric-hotspot-q")]
+pub(crate) mod lmetric_hotspot;
 pub(crate) mod policy_runner;
 pub(crate) mod policy_trait;
 #[cfg(any(feature = "preble-q", feature = "preble-bs-q", feature = "preble-tps-q"))]
@@ -114,6 +118,7 @@ pub(crate) use simple::RoundRobinQ;
 // always re-exported. The corresponding TaskAssigner alias at the
 // bottom of this module picks it up when no other policy feature is
 // selected.
+#[allow(unused_imports)] // The fallback is unused in explicit LMetric builds.
 pub(crate) use vllm::JShortestWeightQ;
 
 use super::kvcache::BlockHashState;
@@ -224,8 +229,12 @@ pub(crate) type TaskAssigner = PolicyRunner<AibrixQ>;
 pub(crate) type TaskAssigner = PolicyRunner<DynamoQ>;
 #[cfg(feature = "dynamo-po-q")]
 pub(crate) type TaskAssigner = PolicyRunner<DynamoPoQ>;
-#[cfg(feature = "lmetric-q")]
+#[cfg(all(feature = "lmetric-q", not(feature = "lmetric-hotspot-q")))]
 pub(crate) type TaskAssigner = PolicyRunner<LmetricQ>;
+#[cfg(feature = "lmetric-m2")]
+pub(crate) type TaskAssigner = PolicyRunner<lmetric_m2::LmetricM2>;
+#[cfg(feature = "lmetric-hotspot-q")]
+pub(crate) type TaskAssigner = PolicyRunner<lmetric_hotspot::LmetricHotspotQ>;
 #[cfg(feature = "preble-q")]
 pub(crate) type TaskAssigner = PolicyRunner<PrebleQ>;
 #[cfg(feature = "preble-bs-q")]
@@ -264,6 +273,7 @@ pub(crate) type TaskAssigner = PolicyRunner<LeastTtftQ>;
         feature = "dynamo-q",
         feature = "dynamo-po-q",
         feature = "lmetric-q",
+        feature = "lmetric-m2",
         feature = "preble-q",
         feature = "preble-bs-q",
         feature = "preble-tps-q",
@@ -280,3 +290,6 @@ pub(crate) type TaskAssigner = PolicyRunner<LeastTtftQ>;
     ))
 ))]
 pub(crate) type TaskAssigner = PolicyRunner<JShortestWeightQ>;
+
+#[cfg(all(test, any(feature = "preble-q", feature = "dynamo-q")))]
+mod cpu_port_tests;

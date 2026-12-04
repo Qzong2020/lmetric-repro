@@ -54,7 +54,7 @@ mod tests {
 
     fn pool(n: usize) -> Vec<Arc<Mutex<ScheduleContext>>> {
         (0..n).map(|_| Arc::new(Mutex::new(ScheduleContext {
-            kv_journal: Default::default(), lmetric: LMetric::default(), block_hash: PrefixBlockHash::new(1024),
+            #[cfg(feature = "dynamo-q")] dynamo: None, kv_journal: Default::default(), lmetric: LMetric::default(), block_hash: PrefixBlockHash::new(1024),
         }))).collect()
     }
 

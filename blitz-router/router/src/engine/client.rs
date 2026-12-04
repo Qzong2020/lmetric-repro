@@ -109,6 +109,9 @@ pub struct EngineStepOutput {
     pub preempted_ids: Vec<u64>,
     /// Request IDs that were aborted by the engine.
     pub aborted_requests: Vec<u64>,
+    /// Experiment protocol: total already reported prefill work for each stopped request.
+    #[serde(default)]
+    pub stopped_prefill: IntMap<u64, usize>,
     /// Monotonic step counter from the engine.
     pub step_id: u64,
 }
@@ -147,6 +150,18 @@ pub trait EngineClient: Send {
         id: u64,
         request: &ValidGenerateRequest,
     ) -> Result<(), EngineClientError>;
+
+    #[allow(private_interfaces)]
+    async fn add_watched_request(
+        &mut self,
+        id: u64,
+        request: &ValidGenerateRequest,
+        _response_tx: &mpsc::UnboundedSender<
+            Result<crate::scheduler::infer::InferStreamResponse, crate::scheduler::infer::InferError>,
+        >,
+    ) -> Result<(), EngineClientError> {
+        self.add_request(id, request).await
+    }
 
     /// Abort a running request on the engine.
     async fn abort_request(&mut self, id: u64) -> Result<(), EngineClientError>;
@@ -340,6 +355,7 @@ mod vllm_impl {
             op_exec_log: m.op_exec_log,
             preempted_ids: m.preempted_ids,
             aborted_requests: m.aborted_requests,
+            stopped_prefill: m.stopped_prefill,
             step_id: m.step_id,
         }
     }
@@ -353,6 +369,22 @@ mod vllm_impl {
             request: &ValidGenerateRequest,
         ) -> Result<(), EngineClientError> {
             let _handle = self.inner.add_request(id, request).await;
+            Ok(())
+        }
+
+        #[allow(private_interfaces)]
+        async fn add_watched_request(
+            &mut self,
+            id: u64,
+            request: &ValidGenerateRequest,
+            response_tx: &mpsc::UnboundedSender<
+                Result<crate::scheduler::infer::InferStreamResponse, crate::scheduler::infer::InferError>,
+            >,
+        ) -> Result<(), EngineClientError> {
+            let handle = self.inner.add_request(id, request).await;
+            if super::super::vllm_http::goodput_abort_enabled() {
+                self.inner.watch_disconnect(id, handle, response_tx.clone());
+            }
             Ok(())
         }
 
@@ -516,6 +548,7 @@ mod zmq_impl {
                 op_exec_log: None,
                 preempted_ids: Vec::new(),
                 aborted_requests: Vec::new(),
+                stopped_prefill: Default::default(),
                 step_id: outputs.step_id.unwrap_or(0) as u64,
             })
         }
@@ -558,7 +591,7 @@ mod zmq_impl {
 #[cfg(feature = "zmq-backend")]
 pub use zmq_impl::ZmqEngineClientAdapter;
 
-#[cfg(all(test, feature = "vllm-backend"))]
+#[cfg(all(test, feature = "vllm-backend", feature = "lmetric-q"))]
 pub(crate) fn lmetric_test_convert(v: serde_json::Value) -> EngineStepOutput {
     vllm_impl::vllm_metric_to_step_output(serde_json::from_value(v).unwrap())
 }
@@ -566,4 +599,68 @@ pub(crate) fn lmetric_test_convert(v: serde_json::Value) -> EngineStepOutput {
 #[cfg(all(test,feature="vllm-backend"))]
 pub(crate) async fn lmetric_kv_connected_receiver(url:&str)->Result<Box<dyn EngineStepReceiver>,EngineClientError> {
     vllm_impl::connected_kv_receiver(url).await
+}
+
+#[cfg(all(test, feature = "vllm-backend"))]
+mod disconnect_tests {
+    use super::*;
+    use std::{io::{Read, Write}, net::TcpListener, time::Duration};
+
+    // A real HTTP stream closes between events, with no application error frame.
+    // An idle healthy connection must remain usable until the peer closes it.
+    async fn disconnect_is_terminal(reset: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (close_tx, close_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            peer.read(&mut request).unwrap();
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+            let event = format!("data: {}\n\n", serde_json::json!({
+                "lmetric_protocol":"request-v1", "engine_epoch":"disconnect-test",
+                "step_id":1, "block_size":128, "kv_groups":1, "kv_events":false,
+                "latency":0, "latency_kind":"schedule_to_completion_host_ms",
+                "execution_mode":"sync", "outputs":[], "prefill_tokens":0
+            }));
+            write!(peer, "{:x}\r\n", event.len()).unwrap();
+            peer.write_all(event.as_bytes()).unwrap();
+            peer.write_all(b"\r\n").unwrap();
+            peer.flush().unwrap();
+            close_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            #[cfg(target_os = "linux")]
+            if reset {
+                use std::os::fd::AsRawFd;
+                #[repr(C)]
+                struct Linger { enabled: i32, seconds: i32 }
+                unsafe extern "C" {
+                    fn setsockopt(fd: i32, level: i32, name: i32, value: *const Linger, len: u32) -> i32;
+                }
+                let linger = Linger { enabled: 1, seconds: 0 };
+                // Linux SO_LINGER=13, SOL_SOCKET=1: close sends TCP RST.
+                assert_eq!(unsafe { setsockopt(peer.as_raw_fd(), 1, 13, &linger, std::mem::size_of::<Linger>() as u32) }, 0);
+            }
+            // Deliberately omit the final chunk, like a killed backend.
+            drop(peer);
+        });
+        let mut receiver = lmetric_kv_connected_receiver(&url).await.unwrap();
+        receiver.recv_step().await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100), receiver.recv_step()).await.is_err());
+        close_tx.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), receiver.recv_step()).await;
+        server.join().unwrap();
+        assert!(result.expect("backend disconnect was hidden by reconnect retries").is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(100), receiver.recv_step()).await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn sse_disconnect_without_error_frame_is_terminal() {
+        disconnect_is_terminal(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sse_connection_reset_is_terminal() {
+        disconnect_is_terminal(true).await;
+    }
 }

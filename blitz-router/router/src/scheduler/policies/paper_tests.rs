@@ -54,7 +54,7 @@ fn pool(req: &Entry, states: &[State]) -> Vec<Arc<Mutex<ScheduleContext>>> {
             cache.insert(&req.block_hash_state.get_hashes()[..s.hits],
                 (1..=s.hits as u64).collect());
         }
-        Arc::new(Mutex::new(ScheduleContext { kv_journal: Default::default(), lmetric: metric, block_hash: cache }))
+        Arc::new(Mutex::new(ScheduleContext { #[cfg(feature = "dynamo-q")] dynamo: None, kv_journal: Default::default(), lmetric: metric, block_hash: cache }))
     }).collect()
 }
 

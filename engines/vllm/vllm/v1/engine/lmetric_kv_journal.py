@@ -14,12 +14,18 @@ def kv_enabled():
 
 class KVJournal:
     def __init__(self, epoch, block_size, num_blocks, max_events=8192,
-                 max_bytes=16 * 1024 * 1024):
+                 max_bytes=16 * 1024 * 1024, version="kv-journal-v1"):
+        if version not in ("kv-journal-v1", "kv-journal-v2"):
+            raise ValueError("Unsupported KV journal version")
+        self.version = version
         self.epoch = epoch
         self.block_size = block_size
         self.num_blocks = num_blocks
         self.max_events = max_events
         self.max_bytes = max_bytes
+        self.context_limit = int(os.getenv("VLLM_LMETRIC_CONTEXT_LIMIT", "8192"))
+        if not 8192 <= self.context_limit <= 131072:
+            raise ValueError("LMetric context limit must be between 8192 and 131072")
         self.seq = 0
         self.pending = []
         self.pending_bytes = 0
@@ -54,18 +60,40 @@ class KVJournal:
     def insert(self, block_id, cache_hash, group_id, block_size, logical_index,
                prefix_token_ids):
         self._check()
+        if self.version != "kv-journal-v1":
+            self._fail("full prefix proof is only supported by kv-journal-v1")
         self._bid(block_id)
         if group_id != 0 or block_size != self.block_size:
             self._fail("unsupported KV group or block size")
         tokens = list(prefix_token_ids)
         if (len(tokens) != (logical_index + 1) * block_size
-                or len(tokens) > 8192 or any(t < 0 for t in tokens)):
+                or len(tokens) > self.context_limit or any(t < 0 for t in tokens)):
             self._fail("invalid or oversized finalized token prefix")
         if block_id in self.mappings:
             self._fail("physical ID inserted without prior removal")
         cache_hash = bytes(cache_hash).hex()
         self._record("cache_insert", block_id=block_id, cache_hash=cache_hash,
                      logical_index=logical_index, prefix_token_ids=tokens)
+        self.mappings[block_id] = cache_hash
+
+    def insert_request(self, block_id, cache_hash, group_id, block_size,
+                       logical_index, request_id):
+        """Bind a finalized block to the Router's existing request token chain."""
+        self._check()
+        self._bid(block_id)
+        if self.version != "kv-journal-v2":
+            self._fail("request references require kv-journal-v2")
+        if group_id != 0 or block_size != self.block_size:
+            self._fail("unsupported KV group or block size")
+        if not 0 <= logical_index < self.context_limit // block_size:
+            self._fail("invalid finalized logical block position")
+        if not isinstance(request_id, str) or not request_id:
+            self._fail("missing finalized block request identity")
+        if block_id in self.mappings:
+            self._fail("physical ID inserted without prior removal")
+        cache_hash = bytes(cache_hash).hex()
+        self._record("cache_insert", block_id=block_id, cache_hash=cache_hash,
+                     logical_index=logical_index, request_id=request_id)
         self.mappings[block_id] = cache_hash
 
     def remove(self, block_id, cache_hash, group_id):
@@ -102,7 +130,7 @@ class KVJournal:
 
     def drain(self):
         self._check()
-        result = dict(version="kv-journal-v1",
+        result = dict(version=self.version,
                       observation_kind="scheduler_cache_metadata",
                       num_blocks=self.num_blocks, mutation_seq=self.seq,
                       mutations=self.pending)

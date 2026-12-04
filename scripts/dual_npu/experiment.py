@@ -41,10 +41,9 @@ def tagged(path,tag):
     # tracing's fmt layer may emit ANSI escapes around the structured line.
     source=strip_ansi(path.read_text(errors='replace'));decoder=json.JSONDecoder();rows=[]
     for match in re.finditer(re.escape(tag+' '),source):
-        tail=source[match.end():]
-        try:row,_=decoder.raw_decode(tail)
+        try:row,_=decoder.raw_decode(source,match.end())
         except json.JSONDecodeError:
-            if '\n' not in tail:break  # live final write is not complete yet
+            if source.find('\n',match.end())<0:break  # live final write is not complete yet
             raise
         rows.append(row)
     return rows

@@ -12,6 +12,7 @@
 //!
 //! Optional fourth field `after_extra: { ... }` appends extra statements
 //! to the post-decision after-block. `chosen: usize` is in scope there.
+//! `on_arrival: { ... }` receives entry/gctx in a separate once-per-Append hook.
 
 use syn::parse::{Parse, ParseStream};
 use syn::{Block, Expr, Ident, Result, Token, Type};
@@ -24,6 +25,7 @@ impl Parse for PolicyInput {
         let mut gctx: Option<Type> = None;
         let mut body: Option<Expr> = None;
         let mut after_extra: Option<Block> = None;
+        let mut on_arrival: Option<Block> = None;
 
         while !input.is_empty() {
             let key: Ident = input.parse()?;
@@ -34,12 +36,13 @@ impl Parse for PolicyInput {
                 "gctx" => gctx = Some(input.parse()?),
                 "body" => body = Some(input.parse()?),
                 "after_extra" => after_extra = Some(input.parse()?),
+                "on_arrival" => on_arrival = Some(input.parse()?),
                 other => {
                     return Err(syn::Error::new(
                         key.span(),
                         format!(
                             "unknown policy! field `{other}`; expected one of: \
-                             name, gctx, body, after_extra"
+                             name, gctx, body, after_extra, on_arrival"
                         ),
                     ));
                 }
@@ -54,6 +57,7 @@ impl Parse for PolicyInput {
             gctx: gctx.ok_or_else(|| syn::Error::new(input.span(), "missing `gctx:`"))?,
             body: body.ok_or_else(|| syn::Error::new(input.span(), "missing `body:`"))?,
             after_extra,
+            on_arrival,
         })
     }
 }

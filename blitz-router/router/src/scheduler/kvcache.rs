@@ -1050,7 +1050,7 @@ mod tests {
             let mut rt = RadixTreeBlockHash::new(num_blocks);
             let mut next_bid: u64 = 0;
 
-            struct SeqState { indices: Vec<u64>, hashes: Vec<u64>, removed: bool }
+            struct SeqState { indices: Vec<u64>, removed: bool }
             let mut live_seqs: Vec<SeqState> = Vec::new();
 
             for op in &ops {
@@ -1068,7 +1068,6 @@ mod tests {
 
                         live_seqs.push(SeqState {
                             indices,
-                            hashes: hashes.clone(),
                             removed: false,
                         });
                     }

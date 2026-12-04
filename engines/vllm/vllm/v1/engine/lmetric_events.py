@@ -23,13 +23,21 @@ def validate_config(config):
     from vllm.v1.engine.lmetric_kv_journal import kv_enabled
 
     p = config.parallel_config
+    # Longer contexts require an explicit experimental opt-in and separate
+    # real-engine validation. Preserve the previously validated default.
+    context_limit = int(os.getenv("VLLM_LMETRIC_CONTEXT_LIMIT", "8192"))
+    if not 8192 <= context_limit <= 131072:
+        raise ValueError("LMetric context limit must be between 8192 and 131072")
     if kv_enabled() and (
         p.tensor_parallel_size != 1 or not config.model_config.enforce_eager
         or not config.cache_config.enable_prefix_caching
-        or config.scheduler_config.max_num_seqs != 1
-        or config.model_config.max_model_len > 8192
+        or not 1 <= config.scheduler_config.max_num_seqs <= 16
+        or config.model_config.max_model_len > context_limit
     ):
-        raise ValueError("LMetric KV requires single-card eager prefix cache, max_num_seqs=1, length<=8192")
+        raise ValueError(
+            "LMetric KV requires single-card eager prefix cache, "
+            f"1<=max_num_seqs<=16, length<={context_limit}"
+        )
     if p.pipeline_parallel_size != 1 or p.data_parallel_size != 1:
         raise ValueError("LMetric request-v1 requires PP=DP=1")
     if config.speculative_config or config.kv_transfer_config or config.ec_transfer_config:
@@ -63,7 +71,10 @@ class RequestEvents:
                     or getattr(spec, "attention_chunk_size", None) is not None
                     or len(pool.cached_block_hash_to_block) != 0):
                 raise ValueError("LMetric KV requires a fresh single FullAttention pool")
-            self.kv_journal = KVJournal(self.epoch, block_size, pool.num_gpu_blocks)
+            self.kv_journal = KVJournal(
+                self.epoch, block_size, pool.num_gpu_blocks,
+                version="kv-journal-v2",
+            )
             pool.lmetric_journal = self.kv_journal
         self.protocol = "request-kv-v1" if self.kv_journal else PROTOCOL
         self.seq = 0

@@ -17,6 +17,8 @@
 //!
 //! Optional `after_extra: { stmts; ... }` appends extra mutations after
 //! the canonical `apply_default_after` call (with `chosen: usize` in scope).
+//! Optional `on_arrival: { ... }` emits Policy::observe_arrival, invoked once
+//! per runner Append; retryable schedule() must not increment arrival counts.
 
 use proc_macro::TokenStream;
 

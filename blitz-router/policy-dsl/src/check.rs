@@ -49,6 +49,7 @@ const ALLOWED_FNS: &[&str] = &[
     "preble_update_after",
     "preble_bs_update_after",
     "preble_tps_compensate_idle",
+    "lmetric_hotspot_select",
     // Helpers
     "root_target",
     "weighted_pick",
@@ -64,6 +65,9 @@ pub fn lint_policy(policy: &PolicyInput) -> Result<(), syn::Error> {
         // The allowlist is the same for *function* calls; arbitrary method calls
         // on `gctx` or its fields are permitted (they go through the type system).
         linter.visit_block(after);
+    }
+    if let Some(ref arrival) = policy.on_arrival {
+        linter.visit_block(arrival);
     }
 
     if linter.errors.is_empty() {

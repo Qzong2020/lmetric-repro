@@ -14,9 +14,9 @@
 //!    both `pod_load` (= `window.len()`, free from the deque) and
 //!    `pod_cost` (= incrementally-maintained `Sum`).
 //!
-//! 3. `cost_model: TargetGpu` — hardcoded prefill polynomial
-//!    coefficients (currently A800 by default). Same tables as Go;
-//!    see [`super::cost_model`].
+//! 3. `cost_config: PrebleCostConfig` — a frozen parameter profile;
+//!    defaults reproduce the legacy A800 proxy, not an NPU calibration.
+//!    See [`super::cost_model`] for the legacy formulas.
 //!
 //! Under `--features preble-q`, this type is aliased as
 //! `PrefixBlockHash` (see `router::scheduler::kvcache`), so every
@@ -46,6 +46,8 @@ use radixtree::Count;
 
 #[cfg(feature = "preble-q")]
 use super::cost_model::{self, TargetGpu};
+#[cfg(feature = "preble-q")]
+use crate::policy_parameters::{LegacyPrefillModel, PrebleCostConfig};
 
 /// Read the CLI-tunable Preble sliding-window duration, in seconds.
 /// Default 180s (3 min, paper-faithful). Shared by all three Preble
@@ -63,21 +65,16 @@ fn preble_window_duration() -> Duration {
 /// at `prefix_cache_preble.go:345`. The `avgTimePerTokenPerPod` Go map
 /// is dead code in production (only tests assign), so we do not
 /// reproduce it.
-#[cfg(feature = "preble-q")]
+#[cfg(all(test, feature = "preble-q"))]
 const TIME_PER_TOKEN_S: f64 = 0.15;
 
-/// Default expected output length when the actual decoding length is
-/// unknown at insert time. Go: `decodingLength = 45`
-/// (`prefix_cache_preble.go`'s env default).
-#[cfg(feature = "preble-q")]
-const DEFAULT_DECODING_LENGTH: usize = 45;
 
 /// Preble-flavoured `BlockHash`. See module docs.
 #[cfg(feature = "preble-q")]
 pub struct PrebleBlockHash {
     inner: RadixTreeBlockHash,
     window: SlidingWindow<f64, Sum>,
-    cost_model: TargetGpu,
+    cost_config: PrebleCostConfig,
 }
 
 #[cfg(feature = "preble-q")]
@@ -91,7 +88,7 @@ impl BlockHash for PrebleBlockHash {
         Self {
             inner: RadixTreeBlockHash::new(num_blocks),
             window: SlidingWindow::new(preble_window_duration(), Sum::default()),
-            cost_model: TargetGpu::default(),
+            cost_config: crate::policy_parameters::preble_cost_config(),
         }
     }
 
@@ -122,6 +119,15 @@ impl BlockHash for PrebleBlockHash {
 
 #[cfg(feature = "preble-q")]
 impl PrebleBlockHash {
+    /// Journal validation rebuilds only the cache tree. Preserve admission
+    /// history across engine steps; an explicit idle reset starts a new trial.
+    pub(crate) fn replace_cache(&mut self, replacement: Self, reset_history: bool) {
+        self.inner = replacement.inner;
+        if reset_history {
+            self.window = replacement.window;
+        }
+    }
+
     /// Push a per-request cost contribution to the sliding window.
     ///
     /// Called from `PrebleQ`'s `after_extra`. Tree state is already
@@ -158,11 +164,17 @@ impl PrebleBlockHash {
         now: Instant,
     ) {
         let prefill_contrib = if num_tokens > 0 {
-            cost_model::prefill_time(self.cost_model, num_tokens, context_length)
+            let model = match self.cost_config.prefill_model {
+                LegacyPrefillModel::A800 => TargetGpu::A800,
+                LegacyPrefillModel::V100 => TargetGpu::V100,
+                LegacyPrefillModel::A6000 => TargetGpu::A6000,
+            };
+            cost_model::prefill_time(model, num_tokens, context_length)
+                * self.cost_config.prefill_scale
         } else {
             0.0
         };
-        let decode_contrib = (decoding_length as f64) * TIME_PER_TOKEN_S;
+        let decode_contrib = (decoding_length as f64) * self.cost_config.decode_seconds_per_token;
         self.window.push(now, prefill_contrib + decode_contrib);
     }
 
@@ -181,7 +193,7 @@ impl PrebleBlockHash {
     /// Default expected output length when the request's decode size
     /// is unknown at insert time. Go: `45`.
     pub fn default_decoding_length(&self) -> usize {
-        DEFAULT_DECODING_LENGTH
+        self.cost_config.expected_output_tokens
     }
 }
 
@@ -436,6 +448,27 @@ mod tests {
 
     #[cfg(feature = "preble-q")]
     #[test]
+    fn journal_cache_replacement_preserves_history_until_explicit_reset() {
+        let mut p = fresh();
+        let now = Instant::now();
+        p.insert(&[11], vec![1]);
+        p.update_with_cost(&[11], 128, 128, 45, now);
+        let cost = p.cost(now);
+        let mut rebuilt = fresh();
+        rebuilt.insert(&[22], vec![2]);
+        p.replace_cache(rebuilt, false);
+        assert_eq!(p.get(&[11]), 0);
+        assert_eq!(p.get(&[22]), 1);
+        assert_eq!(p.load(now), 1);
+        assert_eq!(p.cost(now), cost);
+        p.replace_cache(fresh(), true);
+        assert_eq!(p.get(&[22]), 0);
+        assert_eq!(p.load(now), 0);
+        assert_eq!(p.cost(now), 0.0);
+    }
+
+    #[cfg(feature = "preble-q")]
+    #[test]
     fn update_pushes_window_entry() {
         let mut p = fresh();
         let t = Instant::now();
@@ -511,6 +544,42 @@ mod tests {
         assert_eq!(p.cost(t), 0.0);
         p.remove(vec![0, 1, 2]);
         assert_eq!(p.load(t), 0);
+    }
+
+    #[cfg(feature = "preble-q")]
+    #[test]
+    fn configured_cost_changes_both_terms_without_future_length() {
+        let t = Instant::now();
+        let mut p = fresh();
+        p.cost_config = PrebleCostConfig {
+            profile_id: "cpu-test-not-calibrated".into(), prefill_scale: 2.0,
+            decode_seconds_per_token: 0.01, expected_output_tokens: 64,
+            ..PrebleCostConfig::default()
+        };
+        p.cost_config.validate().unwrap();
+        assert_eq!(p.default_decoding_length(), 64);
+        p.update_with_cost(&[], 128, 1024, p.default_decoding_length(), t);
+        let expected = 2.0 * cost_model::prefill_time(TargetGpu::A800, 128, 1024) + 0.64;
+        assert!((p.cost(t) - expected).abs() < 1e-12);
+        // Tree replacement must preserve the per-replica parameter identity too.
+        p.replace_cache(fresh(), false);
+        assert_eq!(p.default_decoding_length(), 64);
+        assert!((p.cost(t) - expected).abs() < 1e-12);
+        p.update_with_cost(&[], 0, 1024, p.default_decoding_length(), t);
+        assert!((p.cost(t) - expected - 0.64).abs() < 1e-12);
+    }
+
+    #[cfg(feature = "preble-q")]
+    #[test]
+    fn legacy_costs_unchanged_across_context_and_block_boundaries() {
+        for context in [127, 128, 129, 192, 383, 384, 4096, 32768, 65536, 130000] {
+            for missed in [0, 1, context / 2, context] {
+                let t = Instant::now(); let mut p = fresh();
+                p.update_with_cost(&[], missed, context, 45, t);
+                let old = if missed == 0 { 0.0 } else { cost_model::prefill_time(TargetGpu::A800, missed, context) } + 45.0 * 0.15;
+                assert_eq!(p.cost(t), old);
+            }
+        }
     }
 
     // ----- Sanity tests for PrebleBsBlockHash / PrebleTpsBlockHash -----

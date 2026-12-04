@@ -177,6 +177,7 @@ mod tests {
             op_exec_log: None,
             preempted_ids: preempted,
             aborted_requests: aborted,
+            stopped_prefill: Default::default(),
             step_id: 0,
         }
     }

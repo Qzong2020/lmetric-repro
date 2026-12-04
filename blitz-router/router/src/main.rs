@@ -83,6 +83,22 @@ struct Args {
     #[cfg(any(feature = "preble-q", feature = "preble-bs-q", feature = "preble-tps-q"))]
     #[clap(default_value_t = 180, long, env)]
     preble_window_secs: u64,
+    /// JSON parameters for the local Preble port (default: legacy A800 proxy).
+    #[cfg(feature = "preble-q")]
+    #[clap(long, env)]
+    preble_cost_config: Option<std::path::PathBuf>,
+    /// JSON parameters for the local Dynamo port (default: overlap weight 1).
+    #[cfg(any(feature = "dynamo-q", feature = "dynamo-po-q"))]
+    #[clap(long, env)]
+    dynamo_cost_config: Option<std::path::PathBuf>,
+    /// Paper two-phase hotspot detector with versioned local implementation choices.
+    #[cfg(feature = "lmetric-hotspot-q")]
+    #[clap(long, env)]
+    lmetric_hotspot_config: Option<std::path::PathBuf>,
+    /// Validate and print local-port parameters, then exit without starting services.
+    #[cfg(any(feature = "preble-q", feature = "dynamo-q", feature = "dynamo-po-q", feature = "lmetric-hotspot-q"))]
+    #[clap(long)]
+    check_policy_config: bool,
     /// Preble-TPS idle-period compensation rate, in forward-steps per
     /// second (default 120 = pure-decode peak rate). Sets the synthetic
     /// rate used to backfill a recently-idle engine's tps_count when it
@@ -188,6 +204,14 @@ fn main() -> Result<(), RouterError> {
         preble_window_secs,
         #[cfg(feature = "preble-tps-q")]
         preble_idle_tps,
+        #[cfg(feature = "preble-q")]
+        preble_cost_config,
+        #[cfg(any(feature = "dynamo-q", feature = "dynamo-po-q"))]
+        dynamo_cost_config,
+        #[cfg(feature = "lmetric-hotspot-q")]
+        lmetric_hotspot_config,
+        #[cfg(any(feature = "preble-q", feature = "dynamo-q", feature = "dynamo-po-q", feature = "lmetric-hotspot-q"))]
+        check_policy_config,
         kvcache_block_size,
         hostname,
         port,
@@ -207,12 +231,30 @@ fn main() -> Result<(), RouterError> {
         model_name,
         chat_template_mode,
         enable_simulator,
+        #[cfg(feature = "simulator")]
         simulator_cache_dir,
+        #[cfg(not(feature = "simulator"))]
+        simulator_cache_dir: _,
+        #[cfg(feature = "simulator")]
         simulator_model_hash,
+        #[cfg(not(feature = "simulator"))]
+        simulator_model_hash: _,
+        #[cfg(feature = "simulator")]
         simulator_num_layers,
+        #[cfg(not(feature = "simulator"))]
+        simulator_num_layers: _,
+        #[cfg(feature = "simulator")]
         simulator_moe,
+        #[cfg(not(feature = "simulator"))]
+        simulator_moe: _,
+        #[cfg(feature = "simulator")]
         simulator_learning_rate,
+        #[cfg(not(feature = "simulator"))]
+        simulator_learning_rate: _,
+        #[cfg(feature = "simulator")]
         simulator_outlier_threshold_ms,
+        #[cfg(not(feature = "simulator"))]
+        simulator_outlier_threshold_ms: _,
     } = args;
 
     // Validate args
@@ -235,7 +277,57 @@ fn main() -> Result<(), RouterError> {
     #[cfg(any(feature = "preble-q", feature = "preble-bs-q", feature = "preble-tps-q"))]
     router::init_preble_params(preble_match_ratio_threshold, preble_window_secs);
 
+    #[cfg(feature = "preble-q")]
+    {
+        let config = match preble_cost_config {
+            Some(path) => router::policy_parameters::PrebleCostConfig::from_path(&path),
+            None => Ok(router::policy_parameters::PrebleCostConfig::default()),
+        }.map_err(RouterError::ArgumentValidation)?;
+        let record = serde_json::json!({"policy": "preble-q", "parameters": config,
+            "calibration_status": "legacy_proxy_not_ascend_calibrated",
+            "match_ratio_threshold": preble_match_ratio_threshold, "window_seconds": preble_window_secs});
+        router::policy_parameters::init_preble_cost(config).map_err(RouterError::ArgumentValidation)?;
+        eprintln!("POLICY_PARAMETERS {record}");
+        if check_policy_config { println!("{record}"); return Ok(()); }
+    }
+    #[cfg(any(feature = "dynamo-q", feature = "dynamo-po-q"))]
+    {
+        let config = match dynamo_cost_config {
+            Some(path) => router::policy_parameters::DynamoCostConfig::from_path(&path),
+            None => Ok(router::policy_parameters::DynamoCostConfig::default()),
+        }.map_err(RouterError::ArgumentValidation)?;
+        let record = serde_json::json!({"policy": if cfg!(feature = "dynamo-q") { "dynamo-q" } else { "dynamo-po-q" },
+            "parameters": config, "calibration_status": "not_ascend_calibrated",
+            "implementation": if cfg!(feature = "dynamo-q") { "official-v1.1.0-selector-and-active-sequences" } else { "legacy-local-prefill-only-ablation" },
+            "routing_mode": if cfg!(feature = "dynamo-q") { "aggregated" } else { "prefill-only-ablation" },
+            "block_load_semantics": if cfg!(feature = "dynamo-q") { "unique_active_complete_prompt_blocks" } else { "floor_potential_prefill_blocks" },
+            "prefill_load_semantics": "pending_until_first_output_plus_uncached_new_prompt",
+            "router_temperature": 0.0, "track_output_blocks": false,
+            "queue_scope": "existing_local_router_and_backend"});
+        router::policy_parameters::init_dynamo_cost(config).map_err(RouterError::ArgumentValidation)?;
+        eprintln!("POLICY_PARAMETERS {record}");
+        if check_policy_config { println!("{record}"); return Ok(()); }
+    }
+
     // Preble-TPS-only: idle-period compensation rate.
+    #[cfg(feature = "lmetric-hotspot-q")]
+    {
+        let config = match lmetric_hotspot_config {
+            Some(path) => router::policy_parameters::LmetricHotspotConfig::from_path(&path),
+            None => Ok(router::policy_parameters::LmetricHotspotConfig::default()),
+        }.map_err(RouterError::ArgumentValidation)?;
+        config.validate_block_size(kvcache_block_size).map_err(RouterError::ArgumentValidation)?;
+        let record = serde_json::json!({"policy": "lmetric-hotspot-q", "parameters": config,
+            "implementation": "paper-section-5.2-two-phase-local-v1",
+            "class_scope": "single-model-router-fixed-block-aligned-prefix",
+            "arrival_scope": "all validated requests at PolicyRunner Append, counted once",
+            "recovery": "one-request-diversion-reset-on-coverage-or-generation-change",
+            "author_detector_source_status": "not_located_in_inspected_public_branches"});
+        router::policy_parameters::init_lmetric_hotspot(config).map_err(RouterError::ArgumentValidation)?;
+        eprintln!("POLICY_PARAMETERS {record}");
+        if check_policy_config { println!("{record}"); return Ok(()); }
+    }
+
     #[cfg(feature = "preble-tps-q")]
     router::init_preble_idle_tps(preble_idle_tps);
 

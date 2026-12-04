@@ -1,3 +1,4 @@
+#[cfg(any(feature = "bailian-impl-q", feature = "preble-q", feature = "preble-bs-q", feature = "preble-tps-q"))]
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use std::ops::{AddAssign, SubAssign};
@@ -112,7 +113,9 @@ pub(crate) struct LMetric {
     pub waiting_reqs: usize,
     /// Token sum of all waiting (to prefill) request
     pub prefill_tokens: isize,
-    /// All tokens of all requests, just summation
+    /// Logical input + generated tokens of live requests, including queued
+    /// and prefilling requests. Shared prefixes are counted per request;
+    /// not unique physical KV occupancy or a decode-only measurement.
     pub all_tokens: usize,
     /// Number of decoding times per second, conform with Bailian's terminology
     pub tps: usize,
@@ -255,6 +258,8 @@ impl AddAssign<LMetricInc> for LMetric {
 }
 
 pub(crate) struct ScheduleContext {
+    #[cfg(feature = "dynamo-q")]
+    pub dynamo: Option<super::policies::dynamo::TrackerHandle>,
     pub lmetric: LMetric,
     pub block_hash: PrefixBlockHash,
     pub kv_journal: crate::engine::kv_journal::KvJournalState,
@@ -265,6 +270,8 @@ impl ScheduleContext {
         if self.kv_journal.active() { self.kv_journal.last } else { self.block_hash.epoch() }
     }
     pub fn invalidate_kv(&mut self, reason: String) {
+        #[cfg(feature = "dynamo-q")]
+        if let Some((worker,tracker)) = &self.dynamo { tracker.lock().unwrap().invalidate(*worker); }
         self.kv_journal.invalidate(reason);
         self.block_hash = PrefixBlockHash::new(self.kv_journal.capacity.max(2));
     }

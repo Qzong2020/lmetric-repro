@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tracing::{instrument, Span};
 
+use crate::scheduler::infer::InferError;
 use crate::ScheduleContext;
 
 use super::policy_trait::Policy;
@@ -97,6 +98,7 @@ where
         while let Some(cmd) = receiver.recv().await {
             match cmd {
                 PolicyCommand::Append(entry, _span) => {
+                    P::observe_arrival(&entry, &mut gctx);
                     metrics::increment_gauge!("blitz_queue_size", 1.0);
                     uncommit_buffer.push_back(*entry);
                     let entry = uncommit_buffer.front().unwrap();
@@ -138,9 +140,11 @@ where
                         all_commit_req_buffers[replica_idx].pop_front()
                     {
                         entry.batch_time = Some(Instant::now());
-                        response_sender.send(Some((id, entry))).unwrap();
+                        if let Err(Some(request)) = response_sender.send(Some((id, entry))) {
+                            all_commit_req_buffers[replica_idx].push_front(request);
+                        }
                     } else {
-                        response_sender.send(None).unwrap();
+                        let _ = response_sender.send(None);
                     }
                 }
             }
@@ -154,9 +158,21 @@ where
 {
     #[instrument(skip_all)]
     fn append(&self, entry: Entry) {
-        self.queue_sender
-            .send(PolicyCommand::Append(Box::new(entry), Span::current()))
-            .unwrap();
+        #[cfg(feature = "vllm-backend")]
+        if tracing::enabled!(target: "request_timing", tracing::Level::DEBUG) {
+            if let Some(t_ns) = crate::request_timing::monotonic_ns() {
+                tracing::debug!(target: "request_timing", request_id = entry.request.request_id,
+                    t_ns, "ROUTER_ENQUEUE");
+            }
+        }
+        let command = PolicyCommand::Append(Box::new(entry), Span::current());
+        if let Err(mpsc::error::SendError(PolicyCommand::Append(entry, _))) =
+            self.queue_sender.send(command)
+        {
+            let _ = entry.response_tx.send(Err(InferError::GenerationError(
+                "Router queue is unavailable".to_string(),
+            )));
+        }
     }
 
     #[instrument(skip_all)]
@@ -164,7 +180,7 @@ where
         let (tx, rx) = oneshot::channel();
         self.queue_sender
             .send(PolicyCommand::NextRequest(replica_id, tx))
-            .unwrap();
-        rx.await.unwrap()
+            .ok()?;
+        rx.await.ok().flatten()
     }
 }

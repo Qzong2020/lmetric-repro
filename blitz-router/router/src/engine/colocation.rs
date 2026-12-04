@@ -58,7 +58,7 @@ mod task_assignment {
     use super::except_management::{ExtContext, ExtState};
     use super::ScheduleContext;
     use crate::{
-        scheduler::infer::{InferError, InferStreamResponse},
+        scheduler::infer::{InferError, InferStreamResponse, TokenTextDecoder},
         scheduler::kvcache::BlockHash,
         scheduler::queue::{Entry, QueuePro},
         ExtExcept, LMetricDec, Token,
@@ -194,7 +194,7 @@ mod task_assignment {
                 Ok(permit) => {
                     if let Some((id, entry)) = queue.next_request(replica_index).await {
                         let _g = wqe_mtx.lock().await;
-                        if let Err(e) = engine_client.add_request(id, &entry.request).await {
+                        if let Err(e) = engine_client.add_watched_request(id, &entry.request, &entry.response_tx).await {
                             tracing::error!(
                                 request_id = id,
                                 engine = replica_index,
@@ -292,7 +292,7 @@ mod task_assignment {
         request_id: u64,
         hit_token_cnt: u64,
         new_token_ids: &Vec<u32>,
-        shared_tokenizer: &Option<Arc<tokenizers::Tokenizer>>,
+        token_texts: &[String],
     ) -> Result<(), ExtExcept> {
         tracing::info!(
             target: "lifecycle",
@@ -305,15 +305,13 @@ mod task_assignment {
             .response_tx
             .send(Ok(InferStreamResponse::Prefill { input_length: entry.request.input_length as usize }))
             .map_err(|_| ExtExcept::FrontendAbort)?;
-        for &t in new_token_ids {
+        for (&t, text) in new_token_ids.iter().zip(token_texts) {
             entry
                 .response_tx
                 .send(Ok(InferStreamResponse::Intermediate {
                     token: Token {
                         id: t,
-                        text: shared_tokenizer.as_ref()
-                            .and_then(|tok| tok.decode(&[t], false).ok())
-                            .unwrap_or_default(),
+                        text: text.clone(),
                         logprob: 0.0,
                     },
                     top_tokens: Vec::default(),
@@ -331,19 +329,17 @@ mod task_assignment {
         entry: &mut Entry,
         request_id: u64,
         new_token_ids: &Vec<u32>,
-        shared_tokenizer: &Option<Arc<tokenizers::Tokenizer>>,
+        token_texts: &[String],
     ) -> Result<(), ExtExcept> {
         tracing::trace!(engine = replica_index, request_id = request_id, "DECODE_STEP");
 
-        for &t in new_token_ids {
+        for (&t, text) in new_token_ids.iter().zip(token_texts) {
             entry
                 .response_tx
                 .send(Ok(InferStreamResponse::Intermediate {
                     token: Token {
                         id: t,
-                        text: shared_tokenizer.as_ref()
-                            .and_then(|tok| tok.decode(&[t], false).ok())
-                            .unwrap_or_default(),
+                        text: text.clone(),
                         logprob: 0.0,
                     },
                     top_tokens: Vec::default(),
@@ -405,6 +401,7 @@ mod task_assignment {
         // Request lifecycle phase tracking (debug invariant enforcement)
         let mut request_phases: IntMap<u64, RequestPhase> =
             IntMap::with_capacity_and_hasher(256, BuildNoHashHasher::<u64>::default());
+        let mut text_decoders: IntMap<u64, TokenTextDecoder> = IntMap::default();
 
         // Handle frontend abortions and backend errors
         let mut cancel_req_ids = Vec::new();
@@ -423,6 +420,7 @@ mod task_assignment {
                     let mut context = schedule_context.lock().await;
                     if context.kv_journal.active() || std::env::var("LMETRIC_REQUIRE_KV_JOURNAL").as_deref()==Ok("1") {
                         context.invalidate_kv(e.to_string());
+                        tracing::warn!(engine = replica_index, "BACKEND_ROUTING_DISABLED");
                         break;
                     }
                     drop(context);
@@ -468,8 +466,19 @@ mod task_assignment {
             // view or untrusted physical ID becomes visible to a policy.
             let kv_started = std::time::Instant::now();
             let prepared_kv = if let Some(journal) = &m.kv_journal {
+                let mut request_hashes = std::collections::HashMap::new();
+                if journal.version == "kv-journal-v2" {
+                    for mutation in &journal.mutations {
+                        if mutation.kind != "cache_insert" { continue; }
+                        if let Some(rid) = mutation.request_id {
+                            if let Some(entry) = entries.get(&rid).or_else(|| except_context.entries.get(&rid)) {
+                                request_hashes.entry(rid).or_insert_with(|| entry.block_hash_state.get_hashes().to_vec());
+                            }
+                        }
+                    }
+                }
                 let mut context = schedule_context.lock().await;
-                match context.kv_journal.prepare(journal, m.engine_epoch.as_deref().unwrap_or(""), m.lmetric_block_size.unwrap_or(0)) {
+                match context.kv_journal.prepare_with_requests(journal, m.engine_epoch.as_deref().unwrap_or(""), m.lmetric_block_size.unwrap_or(0), &request_hashes) {
                     Ok(prepared) => Some(prepared),
                     Err(reason) => {
                         tracing::error!(engine=replica_index, %reason, "KV_JOURNAL_INVALID");
@@ -641,8 +650,46 @@ mod task_assignment {
                     }
                 }
             }
+            for (&id, &processed) in &m.stopped_prefill {
+                let entry = entries.remove(&id).or_else(|| {
+                    except_context.entries.contains_key(&id)
+                        .then(|| except_context.put(ExtState::Term(id))).flatten()
+                });
+                let Some(entry) = entry else {
+                    tracing::error!(engine = replica_index, request_id = id, "GOODPUT_UNKNOWN_STOP");
+                    schedule_context.lock().await.invalidate_kv("unknown goodput stop".into());
+                    return;
+                };
+                request_phases.remove(&id);
+                metric_delta.bs_dec += 1;
+                metric_delta.all_tokens_inc -= (entry.request.input_length as usize
+                    + entry.generated_token_cnt) as isize;
+                if entry.generated_token_cnt == 0 {
+                    metric_delta.waiting_reqs_dec += 1;
+                    metric_delta.prefill_tokens_dec += entry.request.input_length as isize
+                        - entry.block_hash_state.pred_hit_tokens() as isize - processed as isize;
+                }
+                if !entry.response_tx.is_closed() {
+                    tracing::error!(engine = replica_index, request_id = id, "GOODPUT_UNEXPECTED_STOP");
+                    let _ = entry.response_tx.send(Err(InferError::GenerationError(
+                        "Unexpected engine cancellation".to_string(),
+                    )));
+                }
+                tracing::info!(target: "lifecycle", engine = replica_index, request_id = id,
+                    generated_tokens = entry.generated_token_cnt, "GOODPUT_STOP_ACK");
+            }
             let mut sctx = schedule_context.lock().await;
 
+            #[cfg(feature = "dynamo-q")]
+            if let Some((_, tracker)) = &sctx.dynamo {
+                let mut tracker = tracker.lock().unwrap();
+                for output in &m.outputs {
+                    tracker.feedback(output.request_id,
+                        output.state == "PREFILL" && (!output.new_token_ids.is_empty() || output.is_finished),
+                        output.is_finished);
+                }
+                for &rid in &m.aborted_requests { tracker.feedback(rid, false, true); }
+            }
             // Update PrefixBlockHash
             let epoch_before = sctx.cache_epoch();
             if !m.evicted_block_ids.is_empty() {
@@ -663,7 +710,16 @@ mod task_assignment {
                     }
                 }
                 sctx.kv_journal = state;
-                sctx.block_hash = tree;
+                #[cfg(feature = "preble-q")]
+                {
+                    let reset_history = m.kv_journal.as_ref().unwrap().mutations
+                        .iter().any(|mutation| mutation.kind == "cache_reset");
+                    sctx.block_hash.replace_cache(tree, reset_history);
+                }
+                #[cfg(not(feature = "preble-q"))]
+                {
+                    sctx.block_hash = tree;
+                }
             }
             sctx.block_hash.remove(m.evicted_block_ids.clone());
             for (rid, block_indices) in &m.cur_used_block_ids {
@@ -780,6 +836,11 @@ mod task_assignment {
             let term_requests = m.aborted_requests;
 
             // slow path: pass generations
+            let trace_kv_boundary = tracing::enabled!(target: "request_timing", tracing::Level::DEBUG)
+                && (!m.stopped_prefill.is_empty() || m.outputs.iter().any(|output| output.is_finished)
+                    || m.kv_journal.as_ref().is_some_and(|journal| {
+                        journal.mutations.iter().any(|mutation| mutation.kind == "cache_reset")
+                    }));
             for request_status in m.outputs {
                 let RequestStepOutput {
                     request_id,
@@ -796,6 +857,22 @@ mod task_assignment {
                     *phase = new_phase;
                 }
 
+                let token_texts = if entries.contains_key(&request_id) {
+                    let decoder = text_decoders.entry(request_id)
+                        .or_insert_with(|| TokenTextDecoder::new(shared_tokenizer.clone()));
+                    let decoded: Result<Vec<_>, _> = new_token_ids.iter().enumerate()
+                        .map(|(i, &id)| decoder.step(id, is_finished && i + 1 == new_token_ids.len()))
+                        .collect();
+                    match decoded {
+                        Ok(texts) => texts,
+                        Err(error) => {
+                            tracing::error!(engine=replica_index, request_id, %error, "STREAM_DECODE_ERROR");
+                            schedule_context.lock().await.invalidate_kv(error.to_string());
+                            return;
+                        }
+                    }
+                } else { Vec::new() };
+
                 match state.as_str() {
                     "PREFILL" if entries.get(&request_id).is_some() => {
                         let entry = entries.get_mut(&request_id).unwrap();
@@ -805,7 +882,7 @@ mod task_assignment {
                             request_id,
                             hit_token_cnt,
                             &new_token_ids,
-                            &shared_tokenizer,
+                            &token_texts,
                         )
                         .await
                         {
@@ -833,7 +910,7 @@ mod task_assignment {
                     "DECODE" if entries.get(&request_id).is_some() => {
                         let entry = entries.get_mut(&request_id).unwrap();
                         if let Err(ExtExcept::FrontendAbort) =
-                            on_decode(replica_index, entry, request_id, &new_token_ids, &shared_tokenizer)
+                            on_decode(replica_index, entry, request_id, &new_token_ids, &token_texts)
                                 .await
                         {
                             cancel_req_ids.push(request_id);
@@ -917,12 +994,22 @@ mod task_assignment {
                     sctx.lmetric.all_tokens.saturating_add_signed(all_tokens_inc);
             }
             // Renew states for next cycle
+            text_decoders.retain(|id, _| entries.contains_key(id));
             temp_leaving_entries.0.clear();
             temp_leaving_entries.1.clear();
             skipped_fault_entries.0.clear();
             skipped_fault_entries.1.clear();
 
             metrics::histogram!("blitz_step_apply_duration_seconds", apply_started.elapsed().as_secs_f64());
+            if trace_kv_boundary {
+                let c = schedule_context.lock().await;
+                let physical = c.kv_journal.mapping_count();
+                tracing::debug!(target: "request_timing", engine = replica_index, step = m.step_id,
+                    mutation_seq = c.kv_journal.last, physical, valid = c.kv_journal.routable(),
+                    bs = c.lmetric.bs, waiting = c.lmetric.waiting_reqs, prefill = c.lmetric.prefill_tokens,
+                    all_tokens = c.lmetric.all_tokens, active = entries.len(),
+                    exceptions = except_context.entries.len(), "ROUTER_KV_BOUNDARY");
+            }
             if tracing::enabled!(target: "cache_tracking", tracing::Level::DEBUG) {
                 let c = schedule_context.lock().await;
                 let state = serde_json::json!({"engine":replica_index,"step_id":m.step_id,

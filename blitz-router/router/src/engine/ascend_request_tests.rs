@@ -49,7 +49,7 @@ mod ascend_request_tests {
     async fn replay(pred: usize, events: Vec<Value>, disconnect: bool) -> Value {
         let (e, rx) = entry();
         let ctx = Arc::new(Mutex::new(ScheduleContext {
-            kv_journal: Default::default(), lmetric:LMetric::default(), block_hash:PrefixBlockHash::new(128),
+            #[cfg(feature = "dynamo-q")] dynamo: None, kv_journal: Default::default(), lmetric:LMetric::default(), block_hash:PrefixBlockHash::new(128),
         }));
         if pred > 0 {
             ctx.lock().await.block_hash.insert(&e.block_hash_state.get_hashes()[..pred],
@@ -202,7 +202,7 @@ mod ascend_request_tests {
         e.request.input_tokens=(0..384).collect();
         e.block_hash_state=BlockHashState::new(&e.request.input_tokens,128);
         let ctx=Arc::new(Mutex::new(ScheduleContext {
-            kv_journal: Default::default(), lmetric:LMetric::default(),block_hash:PrefixBlockHash::new(128)}));
+            #[cfg(feature = "dynamo-q")] dynamo: None, kv_journal: Default::default(), lmetric:LMetric::default(),block_hash:PrefixBlockHash::new(128)}));
         ctx.lock().await.block_hash.insert(&e.block_hash_state.get_hashes()[..1],vec![1]);
         assert_eq!(LmetricQ::schedule(&e,&[ctx.clone()],&mut ()).await,Some(0));
         let (tx,cq)=channel(8);tx.send(e).await.unwrap();

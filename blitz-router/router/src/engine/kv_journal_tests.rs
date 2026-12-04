@@ -14,7 +14,7 @@ mod kv_journal_integration_tests {
         let (response_tx,rx)=mpsc::unbounded_channel();let n=tokens.len();
         (Entry {block_hash_state:BlockHashState::new(&tokens,128),request:ValidGenerateRequest {request_id:id,messages:vec![],inputs:String::new(),input_length:n as u32,truncate:0,decoder_input_details:false,params:GenerationParams {temperature:1.0,repetition_penalty:1.0,top_k:0,top_p:1.0,seed:0,max_new_tokens:8,stop_sequences:vec![],ignore_eos_token:false},top_n_tokens:0,input_tokens:tokens},response_tx,span:tracing::Span::none(),temp_span:None,queue_time:tokio::time::Instant::now(),batch_time:Some(tokio::time::Instant::now()),generated_token_cnt:0,prev_token_time:None,time_of_per_token:None,max_time_between_tokens:Duration::ZERO},rx)
     }
-    fn context()->Arc<Mutex<ScheduleContext>> {Arc::new(Mutex::new(ScheduleContext {lmetric:LMetric::default(),block_hash:PrefixBlockHash::new(16),kv_journal:Default::default()}))}
+    fn context()->Arc<Mutex<ScheduleContext>> {Arc::new(Mutex::new(ScheduleContext {lmetric:LMetric::default(),block_hash:PrefixBlockHash::new(16),#[cfg(feature = "dynamo-q")] dynamo: None, kv_journal:Default::default()}))}
     fn ledger(c:&ScheduleContext)->Value {json!({"bs":c.lmetric.bs,"waiting":c.lmetric.waiting_reqs,"prefill":c.lmetric.prefill_tokens,"all_tokens":c.lmetric.all_tokens})}
     struct BadOnce {step:Option<EngineStepOutput>}
     #[async_trait::async_trait]
@@ -28,6 +28,64 @@ mod kv_journal_integration_tests {
         assert_eq!(ledger(&*ctx.lock().await),json!({"bs":1,"waiting":1,"prefill":313,"all_tokens":313}));
         assert!(!ctx.lock().await.kv_journal.routable());
         let (e,_rx)=entry(102,vec![7;313]);assert_eq!(LmetricQ::schedule(&e,&[ctx.clone()],&mut ()).await,None);
+    }
+
+    struct V2Steps { steps:std::collections::VecDeque<EngineStepOutput>, ctx:Arc<Mutex<ScheduleContext>>, expected_hashes:Vec<u64> }
+    #[async_trait::async_trait]
+    impl EngineStepReceiver for V2Steps {
+        async fn recv_step(&mut self)->Result<EngineStepOutput,EngineClientError> {
+            if self.steps.is_empty() {
+                // Check before simulated disconnect: disconnect intentionally
+                // clears the routing tree while retaining the physical registry.
+                let c=self.ctx.lock().await;
+                assert_eq!(c.block_hash.get(&self.expected_hashes),self.expected_hashes.len());
+            }
+            self.steps.pop_front().ok_or(EngineClientError::StreamEnded)
+        }
+    }
+    fn compact_step(ms:Value,last:u64,prefill:usize,outputs:Value)->EngineStepOutput {
+        crate::engine::client::lmetric_test_convert(json!({"lmetric_protocol":"request-kv-v1","engine_epoch":"v2","block_size":128,
+            "kv_journal":{"version":"kv-journal-v2","observation_kind":"scheduler_cache_metadata","num_blocks":16,"mutation_seq":last,"mutations":ms},
+            "prefill_tokens":prefill,"outputs":outputs}))
+    }
+    fn compact_insert(seq:u64,bid:u64,index:usize,rid:u64)->Value {
+        json!({"mutation_seq":seq,"type":"cache_insert","group_id":0,"block_size":128,"block_id":bid,"cache_hash":format!("{:064x}",bid),"logical_index":index,"request_id":rid})
+    }
+    #[tokio::test]
+    async fn v2_completion_uses_prompt_and_previous_generated_tokens_before_final_release() {
+        let ctx=context();let (mut e,_rx)=entry(101,vec![7;383]);e.request.params.max_new_tokens=2;
+        assert_eq!(LmetricQ::schedule(&e,&[ctx.clone()],&mut ()).await,Some(0));
+        let first=compact_step(json!([
+            {"mutation_seq":1,"type":"cache_reset","group_id":0,"block_size":128,"reason":"initial_empty"},
+            compact_insert(2,1,0,101),compact_insert(3,2,1,101),
+            {"mutation_seq":4,"type":"request_blocks","group_id":0,"block_size":128,"request_id":101,"block_ids":[1,2,3]}
+        ]),4,383,json!([{"request_id":101,"new_token_ids":[5],"state":"PREFILL","is_finished":false,"hit_token_cnt":0}]));
+        let last=compact_step(json!([compact_insert(5,3,2,101),
+            {"mutation_seq":6,"type":"request_release","group_id":0,"block_size":128,"request_id":101,"block_ids":[]}
+        ]),6,0,json!([{"request_id":101,"new_token_ids":[8],"state":"DECODE","is_finished":true,"hit_token_cnt":0}]));
+        let (tx,cq)=channel(8);tx.send(e).await.unwrap();let (_et,er)=mpsc::unbounded_channel();
+        let mut tokens=vec![7;383];tokens.push(5);
+        let hashes=BlockHashState::new(&tokens,128).get_hashes().to_vec();
+        completion_event_loop(0,Box::new(V2Steps{steps:vec![first,last].into(),ctx:ctx.clone(),expected_hashes:hashes.clone()}),Arc::new(Mutex::new(())),cq,er,ctx.clone(),None).await;
+        let c=ctx.lock().await;
+        assert_eq!(ledger(&c),json!({"bs":0,"waiting":0,"prefill":0,"all_tokens":0}));
+        assert_eq!(c.kv_journal.mapping_count(),3);assert!(c.kv_journal.requests.is_empty());
+        assert!(!c.kv_journal.routable());assert_eq!(c.block_hash.get(&hashes),0);
+    }
+    #[tokio::test]
+    async fn v2_unknown_request_stops_before_accounting() {
+        let ctx=context();let (e,_rx)=entry(101,vec![7;313]);
+        assert_eq!(LmetricQ::schedule(&e,&[ctx.clone()],&mut ()).await,Some(0));
+        let bad=compact_step(json!([
+            {"mutation_seq":1,"type":"cache_reset","group_id":0,"block_size":128,"reason":"initial_empty"},
+            compact_insert(2,1,0,202),
+            {"mutation_seq":3,"type":"request_blocks","group_id":0,"block_size":128,"request_id":202,"block_ids":[1]}
+        ]),3,313,json!([{"request_id":101,"new_token_ids":[7],"state":"PREFILL","is_finished":false,"hit_token_cnt":0}]));
+        let (tx,cq)=channel(8);tx.send(e).await.unwrap();let (_et,er)=mpsc::unbounded_channel();
+        completion_event_loop(0,Box::new(BadOnce{step:Some(bad)}),Arc::new(Mutex::new(())),cq,er,ctx.clone(),None).await;
+        let c=ctx.lock().await;
+        assert_eq!(ledger(&c),json!({"bs":1,"waiting":1,"prefill":313,"all_tokens":313}));
+        assert!(!c.kv_journal.routable());assert_eq!(c.kv_journal.mapping_count(),0);
     }
     #[tokio::test]
     async fn kv_journal_admission_rechecks_after_observation() {

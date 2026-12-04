@@ -32,6 +32,14 @@ pub fn lower(policy: &PolicyInput) -> TokenStream {
     let name = &policy.name;
     let gctx = &policy.gctx;
     let body = &policy.body;
+    let on_arrival = policy.on_arrival.as_ref().map(|block| {
+        quote! {
+            fn observe_arrival(
+                entry: &crate::policies::Entry,
+                gctx: &mut Self::GlobalContext,
+            ) { #block }
+        }
+    }).unwrap_or_default();
 
     let after_extra = policy
         .after_extra
@@ -47,6 +55,8 @@ pub fn lower(policy: &PolicyInput) -> TokenStream {
 
         impl crate::policies::policy_trait::Policy for #name {
             type GlobalContext = #gctx;
+
+            #on_arrival
 
             #[allow(unused_variables, clippy::let_and_return)]
             fn schedule<'a>(

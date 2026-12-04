@@ -1,6 +1,6 @@
 # Scheduling Policies — Canonical DSL Listings
 
-This document is the catalog of every scheduling policy in the router. Each policy has a one-block spec-form DSL listing in §2 and a corresponding `policy! { ... }` invocation in `router/src/policies/...`. The 1:1 correspondence is enforced by the macro lint described in `implementation.md` §2.2.
+This document is the catalog of every scheduling policy in the router. Most policies have a one-block spec-form DSL listing in §2 and a corresponding `policy! { ... }` invocation. `dynamo-q` embeds the official v1.1.0 selector and active-sequence tracker through an explicit `Policy` adapter in `router/src/scheduler/policies/dynamo/upstream_adapter.rs`. The 1:1 correspondence is enforced by the macro lint described in `implementation.md` §2.2.
 
 For the schema (fields, named functions, reducers) every listing references, see `schema.md`.
 
@@ -15,7 +15,7 @@ Trivial policies — those with no upstream-system origin AND whose DSL expressi
 - `least-wait-token-q`
 - `bounded-most-hit-q`
 
-Policies derived from an upstream baseline system live in a per-system module (one file or one directory). The `<name>-q` cargo feature still routes 1:1 to a single `policy!` invocation; the partition is for review ergonomics (a reviewer can hold "everything llm-d-derived" or "everything Dynamo-derived" in working memory at once).
+Policies derived from an upstream baseline system live in a per-system module (one file or one directory). Except for the upstream `dynamo-q` adapter, the `<name>-q` cargo feature routes 1:1 to a single `policy!` invocation; the partition is for review ergonomics (a reviewer can hold "everything llm-d-derived" or "everything Dynamo-derived" in working memory at once).
 
 | Module | Cargo features |
 |---|---|
@@ -30,6 +30,12 @@ Policies derived from an upstream baseline system live in a per-system module (o
 llm-d policies that cannot be expressed in the DSL (e.g. session-aware) are NOT ported; reference: `workspace/llm-d-scheduler/`.
 
 The codegen treats single-file modules and directory modules identically; the partition is for human ergonomics only (review burden, drift visibility).
+
+## Dynamo v1.1.0 adapter
+
+`dynamo-q` uses unmodified official v1.1.0 `DefaultWorkerSelector` and `ActiveSequencesMultiWorker` source, pinned at `0dd5374474c497f3dacc4fabdbac5c6f275e5acb`. In aggregated mode its score is `weight * potential_prefill_tokens / block_size + potential_decode_blocks`. Pending prefill remains until first output; active complete prompt blocks are deduplicated across requests. Default output-block tracking is disabled. Scores retain f64 precision; equal scores prefer smaller cache trees, then use the upstream tie behavior. The local Router and backend keep their existing queues and confirmed KV journal cache index.
+
+This replaces the archived decode-node formula with its logical-context proxy. Schema-1 profiles are rejected by the new binary. See [version scope and validation](../../../docs/dynamo_v1_1_0_alignment_2026-11-04.md). `dynamo-po-q` below remains an unsupported local prefill-only ablation and does not represent the validated aggregated baseline.
 
 ## 2. Canonical DSL listings
 
@@ -55,11 +61,6 @@ policy bounded-most-hit-q (gctx: ()):
     Filter (queued_tokens(sctx) < BOUND)
       (Select max by hit_blocks(req, sctx))
       (Select min by prefill_tokens(req, sctx))
-    after: default
-
-policy dynamo-q (gctx: ()):                              # Dynamo Decode-node logit
-    Select min by w · (new_tokens(req, sctx) / sctx.block_size)
-                  + new_blocks(req, sctx) + decode_blocks(sctx)
     after: default
 
 policy dynamo-po-q (gctx: ()):                           # Dynamo Prefill-node logit

@@ -282,10 +282,16 @@ class BlockPool:
             self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
             if self.lmetric_journal is not None:
                 index = num_cached_blocks + i
-                self.lmetric_journal.insert(
-                    blk.block_id, block_hash, kv_cache_group_id, block_size,
-                    index, request.all_token_ids[: (index + 1) * block_size],
-                )
+                if self.lmetric_journal.version == "kv-journal-v2":
+                    self.lmetric_journal.insert_request(
+                        blk.block_id, block_hash, kv_cache_group_id, block_size,
+                        index, request.request_id,
+                    )
+                else:
+                    self.lmetric_journal.insert(
+                        blk.block_id, block_hash, kv_cache_group_id, block_size,
+                        index, request.all_token_ids[: (index + 1) * block_size],
+                    )
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 

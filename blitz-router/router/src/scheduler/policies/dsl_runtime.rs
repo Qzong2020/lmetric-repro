@@ -30,10 +30,19 @@ pub(crate) struct Observation {
     pub bs: usize,
     pub waiting: usize,
     pub queued_tokens: isize,
+    #[allow(dead_code)] // Available to policies with other feature sets.
     pub all_tokens: usize,
     pub block_size: usize,
     pub hit_blocks: usize,
+    #[allow(dead_code)] // Available to policies with other feature sets.
+    pub cache_blocks: usize,
     pub epoch: u64,
+    /// Backend process generation, distinct from the frequently changing cache epoch.
+    #[cfg(feature = "lmetric-hotspot-q")]
+    pub engine_generation: u64,
+    /// Immutable startup weight, captured with the score inputs.
+    #[cfg(any(feature = "dynamo-q", feature = "dynamo-po-q"))]
+    pub dynamo_overlap_weight: f64,
     /// Preble: per-replica `pod_load` snapshot (count of recent
     /// requests routed to this replica in the 3-min window). Captured
     /// from `sctx.block_hash.load(now)` only under `--features
@@ -86,6 +95,14 @@ pub(crate) async fn capture_observations(
         let now = std::time::Instant::now();
         #[cfg(feature = "preble-tps-q")]
         let bs_now = sctx.lmetric.bs;
+        #[cfg(feature = "preble-q")]
+        let preble_load = sctx.block_hash.load(now);
+        #[cfg(feature = "preble-q")]
+        let preble_cost = sctx.block_hash.cost(now);
+        #[cfg(feature = "preble-q")]
+        tracing::debug!(target: "scheduling", request_id = entry.request.request_id,
+            engine = idx, preble_load, preble_cost_scaled = (preble_cost * 1000.0) as i64,
+            "PREBLE_CANDIDATE");
         tracing::debug!(target: "scheduling", request_id = entry.request.request_id,
             engine = idx, routing_enabled = sctx.kv_journal.routable(),
             bs = sctx.lmetric.bs, waiting = sctx.lmetric.waiting_reqs,
@@ -105,11 +122,17 @@ pub(crate) async fn capture_observations(
             all_tokens: sctx.lmetric.all_tokens,
             block_size,
             hit_blocks,
+            cache_blocks: sctx.block_hash.len(),
             epoch,
+            #[cfg(feature = "lmetric-hotspot-q")]
+            engine_generation: sctx.kv_journal.epoch.as_deref()
+                .map(|s| xxhash_rust::xxh3::xxh3_64(s.as_bytes())).unwrap_or(0),
+            #[cfg(any(feature = "dynamo-q", feature = "dynamo-po-q"))]
+            dynamo_overlap_weight: crate::policy_parameters::dynamo_overlap_weight(),
             #[cfg(feature = "preble-q")]
-            preble_load: sctx.block_hash.load(now),
+            preble_load,
             #[cfg(feature = "preble-q")]
-            preble_cost: sctx.block_hash.cost(now),
+            preble_cost,
             #[cfg(feature = "preble-bs-q")]
             preble_bs_sum: sctx.block_hash.bs_sum(now),
             #[cfg(feature = "preble-tps-q")]
@@ -123,6 +146,16 @@ pub(crate) async fn capture_observations(
 // Named pure-fn library (docs/dsl/schema.md §5)
 // =========================================================================
 
+/// Preview a stateful hotspot decision; confirmation changes commit only after
+/// apply_default_after succeeds. Arrival counts come from the runner hook.
+#[cfg(feature = "lmetric-hotspot-q")]
+pub(crate) fn lmetric_hotspot_select(
+    entry: &Entry, observations: &[Observation],
+    gctx: &mut super::lmetric_hotspot::HotspotContext,
+) -> Option<usize> {
+    gctx.select(entry, observations)
+}
+
 /// New (uncached) prefill tokens contributed by `req` if routed to `sctx`.
 #[inline]
 pub(crate) fn new_tokens(req: &ValidGenerateRequest, sctx: &Observation) -> usize {
@@ -135,6 +168,7 @@ pub(crate) fn new_tokens(req: &ValidGenerateRequest, sctx: &Observation) -> usiz
 /// `new_tokens / block_size` at partial-block boundaries (the trailing
 /// partial token always rounds up to one extra block here).
 #[inline]
+#[allow(dead_code)] // Referenced by feature-selected DSL policies.
 pub(crate) fn new_blocks(req: &ValidGenerateRequest, sctx: &Observation) -> usize {
     if sctx.block_size == 0 {
         return 0;
@@ -164,12 +198,14 @@ pub(crate) fn hit_blocks(_req: &ValidGenerateRequest, sctx: &Observation) -> usi
 
 /// Preble-flavored alias for `hit_blocks`.
 #[inline]
+#[allow(dead_code)] // Referenced by feature-selected DSL policies.
 pub(crate) fn match_blocks(req: &ValidGenerateRequest, sctx: &Observation) -> usize {
     hit_blocks(req, sctx)
 }
 
 /// Fraction of `req`'s input tokens already cached at this replica.
 #[inline]
+#[allow(dead_code)] // Referenced by feature-selected DSL policies.
 pub(crate) fn hit_pct(req: &ValidGenerateRequest, sctx: &Observation) -> f32 {
     if req.input_tokens.is_empty() {
         return 0.0;
@@ -177,8 +213,11 @@ pub(crate) fn hit_pct(req: &ValidGenerateRequest, sctx: &Observation) -> f32 {
     (sctx.hit_blocks * sctx.block_size) as f32 / req.input_tokens.len() as f32
 }
 
-/// Approximation of decode-phase block load at this replica.
+/// Legacy Dynamo proxy: floor(total live logical context tokens / block_size).
+/// Includes queued and prefilling requests, and counts shared prefixes per
+/// request. This is neither decode-only load nor unique physical KV occupancy.
 #[inline]
+#[allow(dead_code)] // Referenced by feature-selected DSL policies.
 pub(crate) fn decode_blocks(sctx: &Observation) -> usize {
     if sctx.block_size == 0 {
         0
@@ -231,8 +270,9 @@ pub(crate) fn preble_global_match_blocks(
 ) -> usize {
     // `observations[i].hit_blocks` was populated by
     // `sctx.block_hash.get(prefix)` for each replica's tree. The max
-    // is the deepest prefix any replica currently caches.
-    observations.iter().map(|o| o.hit_blocks).max().unwrap_or(0)
+    // is the deepest prefix any eligible replica currently caches.
+    observations.iter().filter(|o| o.routing_enabled)
+        .map(|o| o.hit_blocks).max().unwrap_or(0)
 }
 
 /// Per-replica longest-match depth (in blocks) — i.e. how deep this
@@ -430,12 +470,14 @@ pub(crate) fn root_target(observations: &[Observation]) -> Vec<&Observation> {
 // =========================================================================
 
 #[inline]
+#[allow(dead_code)] // Referenced by feature-selected DSL policies.
 pub(crate) fn mean_of_usize(obs: &[Observation], proj: impl Fn(&Observation) -> usize) -> f32 {
     if obs.is_empty() { return 0.0; }
     obs.iter().map(|o| proj(o) as f32).sum::<f32>() / obs.len() as f32
 }
 
 #[inline]
+#[allow(dead_code)] // Referenced by feature-selected DSL policies.
 pub(crate) fn std_of_usize(obs: &[Observation], proj: impl Fn(&Observation) -> usize + Copy) -> f32 {
     if obs.len() <= 1 { return 0.0; }
     let m = mean_of_usize(obs, proj);
@@ -446,11 +488,13 @@ pub(crate) fn std_of_usize(obs: &[Observation], proj: impl Fn(&Observation) -> u
 }
 
 #[inline]
+#[allow(dead_code)] // Referenced by feature-selected DSL policies.
 pub(crate) fn min_of_usize(obs: &[Observation], proj: impl Fn(&Observation) -> usize) -> usize {
     obs.iter().map(proj).min().unwrap_or(0)
 }
 
 #[inline]
+#[allow(dead_code)] // Referenced by feature-selected DSL policies.
 pub(crate) fn max_of_usize(obs: &[Observation], proj: impl Fn(&Observation) -> usize) -> usize {
     obs.iter().map(proj).max().unwrap_or(0)
 }
@@ -482,11 +526,13 @@ pub(crate) fn std_of_f32(obs: &[Observation], proj: impl Fn(&Observation) -> f32
 }
 
 #[inline]
+#[allow(dead_code)] // Referenced by feature-selected DSL policies.
 pub(crate) fn min_of_f32(obs: &[Observation], proj: impl Fn(&Observation) -> f32) -> f32 {
     obs.iter().map(proj).fold(f32::INFINITY, f32::min)
 }
 
 #[inline]
+#[allow(dead_code)] // Referenced by feature-selected DSL policies.
 pub(crate) fn max_of_f32(obs: &[Observation], proj: impl Fn(&Observation) -> f32) -> f32 {
     obs.iter().map(proj).fold(f32::NEG_INFINITY, f32::max)
 }
@@ -530,11 +576,40 @@ pub(crate) async fn apply_default_after(
     chosen: usize,
     cached: &Observation,
 ) -> bool {
-    let request = &entry.request;
     let mut context = all_sctx[chosen].lock().await;
+    apply_observation(entry, &mut context, chosen, cached)
+}
+
+/// M2 must re-score if the selected replica's guard inputs changed while
+/// its observation was unlocked. The baseline keeps its existing commit path.
+#[cfg(feature = "lmetric-m2")]
+pub(crate) async fn apply_guarded_after(
+    entry: &Entry,
+    all_sctx: &[Arc<Mutex<ScheduleContext>>],
+    cached: &Observation,
+) -> bool {
+    let mut context = all_sctx[cached.idx].lock().await;
+    let metric = &context.lmetric;
+    if metric.bs != cached.bs || metric.waiting_reqs != cached.waiting
+        || metric.prefill_tokens != cached.queued_tokens
+        || (context.cache_epoch() != cached.epoch
+            && context.block_hash.get(entry.block_hash_state.get_hashes()) != cached.hit_blocks)
+    {
+        return false;
+    }
+    apply_observation(entry, &mut context, cached.idx, cached)
+}
+
+fn apply_observation(
+    entry: &Entry,
+    context: &mut ScheduleContext,
+    chosen: usize,
+    cached: &Observation,
+) -> bool {
+    let request = &entry.request;
     if !context.kv_journal.routable() { return false; }
     let current_epoch = context.cache_epoch();
-    let ScheduleContext { lmetric, block_hash, .. } = &mut *context;
+    let ScheduleContext { lmetric, block_hash, .. } = context;
     let hit_nblks = if cached.epoch == current_epoch {
         cached.hit_blocks
     } else {
