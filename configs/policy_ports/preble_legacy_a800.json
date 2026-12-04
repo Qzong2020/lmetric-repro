@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "profile_id": "legacy-a800",
+  "prefill_model": "a800",
+  "prefill_scale": 1.0,
+  "decode_seconds_per_token": 0.15,
+  "expected_output_tokens": 45
+}

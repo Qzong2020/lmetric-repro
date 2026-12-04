@@ -1,0 +1,49 @@
+{
+  "model_revision": null,
+  "model": "/models/Qwen2.5-7B-Instruct",
+  "served_model_name": "local-qwen25-7b",
+  "physical_devices": [
+    1,
+    2,
+    3,
+    4
+  ],
+  "logical_devices": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "engine_base_port": 18281,
+  "router_port": 18290,
+  "gpu_memory_utilization": 0.7,
+  "max_num_seqs": 16,
+  "max_model_len": 8192,
+  "max_num_batched_tokens": 2048,
+  "block_size": 128,
+  "tensor_parallel_size": 1,
+  "execution_mode": "sync_eager",
+  "num_gpu_blocks_override": 4096,
+  "router_max_concurrent_requests": 256,
+  "request_timeout_seconds": 600,
+  "measured_requests": 64,
+  "warmup_requests": 16,
+  "repeats": 3,
+  "loads": {
+    "low": 0.08,
+    "medium": 0.25,
+    "high": 0.5
+  },
+  "policies": [
+    "round-robin-q",
+    "join-shortest-weight-q",
+    "most-hit-q",
+    "lmetric-q"
+  ],
+  "ordering_seed": 260327,
+  "load_semantics": "candidate timestamp speed factors; utilization labels require pilot calibration",
+  "cache_initial_state": "kernel warmup followed by verified idle reset before every measured group",
+  "hotspot_protection": false,
+  "model_identity": "local Qwen2.5-7B-Instruct; distinct from paper Qwen2-7B",
+  "allow_model_download": false
+}

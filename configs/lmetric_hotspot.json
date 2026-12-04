@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "profile_id": "paper-two-phase-local-v1",
+  "window_seconds": 60,
+  "prefix_tokens": 1024,
+  "min_hit_ratio": 0.5,
+  "max_window_requests": 100000
+}
